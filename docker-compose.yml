@@ -1,0 +1,227 @@
+name: honeytrap-platform
+
+services:
+  # =========================================================================
+  # 1. MESSAGE BROKER: Apache Kafka in KRaft Mode (No ZooKeeper, Laptop-Light)
+  # =========================================================================
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    hostname: kafka
+    ports:
+      - "9092:9092"
+    environment:
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093,EXTERNAL://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://${EC2_PUBLIC_IP:-localhost}:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      KAFKA_LOG_RETENTION_HOURS: 168
+      KAFKA_JVM_PERFORMANCE_OPTS: "-Xms256m -Xmx768m"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:29092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+    restart: unless-stopped
+
+  # Creates the honeypot_events topic with 3 partitions and 7-day retention
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - >
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists
+        --topic honeypot_events --partitions 3 --replication-factor 1
+        --config retention.ms=604800000 --config retention.bytes=-1
+
+  # =========================================================================
+  # 2. SERVING TIER: PostgreSQL 15.7 (Batch, Speed & Unified Merged Views)
+  # =========================================================================
+  postgres:
+    image: postgres:15.7
+    hostname: postgres
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-data_engineer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-secure-password}
+      POSTGRES_DB: ${POSTGRES_DB:-analytics_db}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+      - ./serving/sql:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-data_engineer} -d ${POSTGRES_DB:-analytics_db}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # =========================================================================
+  # 3. PRODUCER: Split-Write Ingestion (Kafka + Local Partitioned Master Store)
+  # =========================================================================
+  producer:
+    build:
+      context: .
+      dockerfile: producer/Dockerfile
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    environment:
+      KAFKA_BOOTSTRAP: kafka:29092
+      TOPIC: honeypot_events
+      SPLIT_WRITE: "true"
+      PRODUCE_RATE: ${PRODUCE_RATE:-50}
+      PRODUCE_MODE: ${PRODUCE_MODE:-live}
+      WRITE_TO_S3: ${WRITE_TO_S3:-false}
+      S3_BUCKET: ${S3_BUCKET:-}
+      DUPLICATE_RATE: ${DUPLICATE_RATE:-0.05}
+      LATE_RATE: ${LATE_RATE:-0.05}
+      LATE_SECONDS: ${LATE_SECONDS:-300}
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+
+  # =========================================================================
+  # 4. SPEED LAYER: Streaming Processor (1-Min Tumbling Windows & Alerts)
+  # =========================================================================
+  streaming:
+    build:
+      context: .
+      dockerfile: streaming/Dockerfile
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP: kafka:29092
+      TOPIC: honeypot_events
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-analytics_db}
+      POSTGRES_USER: ${POSTGRES_USER:-data_engineer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-secure-password}
+      WINDOW_SECONDS: 60
+      ALLOWED_LATENESS_SECONDS: 180
+    restart: unless-stopped
+
+  # =========================================================================
+  # 5. BATCH LAYER: Scheduled Local Idempotent Recomputation
+  # =========================================================================
+  batch-scheduler:
+    build:
+      context: .
+      dockerfile: batch/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-analytics_db}
+      POSTGRES_USER: ${POSTGRES_USER:-data_engineer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-secure-password}
+      S3_BUCKET: ${S3_BUCKET:-}
+      BATCH_INTERVAL_SECONDS: ${BATCH_INTERVAL_SECONDS:-300}
+      RUN_SCHEDULER: "true"
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped
+
+  # =========================================================================
+  # 6. VISUALIZATION TIER: Apache Superset 4.0.2 (Port 8088)
+  # =========================================================================
+  superset:
+    build:
+      context: .
+      dockerfile: superset/Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8088:8088"
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-kjasd9823hjasd89723jkhasdf789234jh-laptop}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:-Admin123!Safe}
+    volumes:
+      - superset_home:/app/superset_home
+    command:
+      - /bin/bash
+      - -c
+      - >
+        superset db upgrade &&
+        (superset fab create-admin --username admin --firstname Admin --lastname User
+        --email admin@example.com --password "$$SUPERSET_ADMIN_PASSWORD" || true) &&
+        superset init &&
+        /usr/bin/run-server.sh
+    restart: unless-stopped
+
+  # =========================================================================
+  # 7. LIVE HONEYPOT DECOYS (Always-On Attack Traps)
+  # =========================================================================
+  web-decoy:
+    build:
+      context: .
+      dockerfile: decoys/Dockerfile
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_BOOTSTRAP: kafka:29092
+      TOPIC: honeypot_events
+      WEB_DECOY_PORT: 8080
+    command: python /app/decoys/web/web_decoy.py
+    restart: unless-stopped
+
+  api-decoy:
+    build:
+      context: .
+      dockerfile: decoys/Dockerfile
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    ports:
+      - "8000:8000"
+    environment:
+      KAFKA_BOOTSTRAP: kafka:29092
+      TOPIC: honeypot_events
+      API_DECOY_PORT: 8000
+    command: python /app/decoys/api/api_decoy.py
+    restart: unless-stopped
+
+  ssh-decoy:
+    build:
+      context: .
+      dockerfile: decoys/Dockerfile
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    ports:
+      - "2222:2222"
+    environment:
+      KAFKA_BOOTSTRAP: kafka:29092
+      TOPIC: honeypot_events
+      SSH_DECOY_PORT: 2222
+    command: python /app/decoys/ssh/ssh_decoy.py
+    restart: unless-stopped
+
+volumes:
+  kafka_data:
+  pg_data:
+  superset_home:

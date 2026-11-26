@@ -1,0 +1,22 @@
+# Environment variables and secrets
+.env
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+
+# Data artifacts and checkpoints
+data/checkpoints/
+data/batch/
+
+# Logs and system
+*.log
+.DS_Store
