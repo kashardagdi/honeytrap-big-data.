@@ -180,12 +180,21 @@ services:
     depends_on:
       kafka-init:
         condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
     ports:
       - "8080:8080"
     environment:
       KAFKA_BOOTSTRAP: kafka:29092
       TOPIC: honeypot_events
       WEB_DECOY_PORT: 8080
+      API_DECOY_HOST: api-decoy
+      SSH_DECOY_HOST: ssh-decoy
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-analytics_db}
+      POSTGRES_USER: ${POSTGRES_USER:-data_engineer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-secure-password}
     command: python /app/decoys/web/web_decoy.py
     restart: unless-stopped
 

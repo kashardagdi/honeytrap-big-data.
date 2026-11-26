@@ -99,8 +99,8 @@ def run_batch_job(target_partition=None):
         # e.g., dt=2026-11-23/hr=12
         partition_str = target_partition
     else:
-        # Default to previous hour or current hour partition
-        target_dt = datetime.now(timezone.utc)
+        # Default to the most recently completed UTC hour so live SPEED windows are never shadowed
+        target_dt = datetime.now(timezone.utc) - timedelta(hours=1)
         partition_str = f"dt={target_dt.strftime('%Y-%m-%d')}/hr={target_dt.strftime('%H')}"
 
     print(f"[Batch Layer] Processing partition: {partition_str}")
@@ -188,7 +188,9 @@ def run_batch_job(target_partition=None):
         if batch_records:
             execute_values(cur, insert_sql, batch_records)
 
-        # 5. Update Batch Cutoff Metadata (advances Lambda boundary)
+        # 5. Update Batch Cutoff Metadata (advances Lambda boundary, never past current time)
+        now_minute = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+        cutoff_time = min(window_end, now_minute)
         meta_sql = """
         INSERT INTO batch_sync_metadata (
             batch_job_id, last_batch_cutoff_time, records_processed,
@@ -197,7 +199,7 @@ def run_batch_job(target_partition=None):
         """
         cur.execute(meta_sql, (
             job_id,
-            window_end,
+            cutoff_time,
             len(deduped_events),
             'SUCCESS',
             duration
@@ -205,7 +207,7 @@ def run_batch_job(target_partition=None):
 
     conn.close()
     print(f"[Batch Layer] Job {job_id} completed successfully in {duration}s!")
-    print(f"[Batch Layer] New authoritative cutoff timestamp: {window_end.isoformat()}")
+    print(f"[Batch Layer] New authoritative cutoff timestamp: {cutoff_time.isoformat()}")
 
 
 def main():
@@ -213,7 +215,7 @@ def main():
     parser.add_argument("--partition", type=str, default="",
                         help="Target partition e.g. dt=2026-11-23/hr=18 (defaults to current hour)")
     parser.add_argument("--scheduler", action="store_true",
-                        default=os.environ.get("RUN_SCHEDULER", "false").lower() in ("true", "1"),
+                        default=False,
                         help="Run in continuous scheduled loop")
     parser.add_argument("--interval", type=int,
                         default=int(os.environ.get("BATCH_INTERVAL_SECONDS", 3600)),

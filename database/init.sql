@@ -160,3 +160,19 @@ SELECT
     ROUND(AVG(avg_risk_weight), 2) AS avg_threat_score
 FROM v_merged_threat_analytics
 GROUP BY source_type;
+
+CREATE OR REPLACE VIEW v_synthetic_vs_decoy AS
+SELECT
+    CASE
+        WHEN entity_key ~ '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' OR entity_key = 'unknown'
+            THEN 'Live Decoy Trap'
+        ELSE 'Synthetic Generator'
+    END AS traffic_origin,
+    source_type,
+    layer_source,
+    SUM(total_events) AS total_events,
+    SUM(high_risk_event_count) AS high_risk_events,
+    SUM(failed_auth_count) AS auth_failures,
+    ROUND(AVG(avg_risk_weight), 2) AS avg_risk_score
+FROM v_merged_threat_analytics
+GROUP BY 1, 2, 3;
